@@ -1,0 +1,9 @@
+# Rust build artifacts
+target/
+**/target/
+
+# OS & Editor temporary files
+.DS_Store
+*.swp
+*.swo
+*~
