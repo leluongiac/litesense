@@ -4,7 +4,34 @@ local config = import("micro/config")
 local shell = import("micro/shell")
 local util = import("micro/util")
 
-local BIN = "litesense"
+local function file_exists(path)
+    local f = io.open(path, "rb")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function resolve_bin()
+    local home = os.getenv("HOME") or ""
+    local candidates = {}
+    if home ~= "" then
+        candidates[#candidates + 1] = home .. "/.local/bin/litesense"
+        candidates[#candidates + 1] = home .. "/.cargo/bin/litesense"
+    end
+    candidates[#candidates + 1] = "/usr/local/bin/litesense"
+    candidates[#candidates + 1] = "/usr/bin/litesense"
+
+    for _, path in ipairs(candidates) do
+        if file_exists(path) then
+            return path
+        end
+    end
+    return "litesense"
+end
+
+local BIN = resolve_bin()
 
 local job = nil
 local req_id = 0

@@ -22,9 +22,9 @@ Traditional LSPs consume heavy RAM/CPU for continuous diagnostics and refactorin
 * **Micro Editor Plugin:** Zero-dependency Lua adapter. Displays suggestions passively in the bottom bar; press `Tab` to insert or cycle through candidates.
 
 ## Project Structure
-
-```text
+```
 litesense/
+├── install.sh                  # Cross-distro Linux installer
 ├── core/                       # Rust core binary
 │   └── src/
 │       ├── main.rs             # NDJSON stdin/stdout loop
@@ -35,6 +35,7 @@ litesense/
 └── adapters/
     └── micro/litesense.lua     # Micro Editor plugin
 ```
+    
 
 ## Protocol (`stdin` / `stdout`)
 
@@ -46,19 +47,26 @@ litesense/
 
 ## Installation & Usage
 
-### 1. Build Core
+### Quick Install (Linux)
+Supports Debian/Ubuntu, Arch, Fedora, openSUSE, Alpine, and Void Linux:
+
+```bash
+git clone https://github.com/leluongiac/litesense.git
+cd litesense
+chmod +x install.sh
+./install.sh
+```
+
+`install.sh` automatically installs missing build tools (`gcc`/`curl`, Rust via `rustup`, and `micro` if absent), builds the release binary into `~/.local/bin/litesense`, and installs the plugin to `~/.config/micro/plug/litesense/litesense.lua`.
+
+### Manual Build
 ```bash
 cd core
 cargo build --release
-mkdir -p ~/.local/bin
-ln -sf "$(pwd)/target/release/litesense" ~/.local/bin/litesense
+mkdir -p ~/.local/bin ~/.config/micro/plug/litesense
+cp target/release/litesense ~/.local/bin/litesense
+cp ../adapters/micro/litesense.lua ~/.config/micro/plug/litesense/litesense.lua
 ```
 
-### 2. Install Micro Plugin
-```bash
-mkdir -p ~/.config/micro/plug/litesense
-ln -sf "$(pwd)/../adapters/micro/litesense.lua" ~/.config/micro/plug/litesense/litesense.lua
-```
-
-### 3. Use
-Open any `.py` file with `micro main.py`. Type to see suggestions in the bottom bar, and press **`Tab`** to insert or cycle.
+### Usage
+Open any `.py` file with `micro main.py`. Type to preview suggestions in the bottom bar, and press **`Tab`** to insert or cycle.
