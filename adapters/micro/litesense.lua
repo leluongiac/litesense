@@ -33,6 +33,27 @@ end
 
 local BIN = resolve_bin()
 
+local OPEN_PAIRS = {
+    ["("] = ")",
+    ["["] = "]",
+    ["{"] = "}",
+    ['"'] = '"',
+    ["'"] = "'",
+}
+
+local CLOSE_PAIRS = {
+    [")"] = true,
+    ["]"] = true,
+    ["}"] = true,
+    ['"'] = true,
+    ["'"] = true,
+}
+
+local COLON_INDENT_FILETYPES = {
+    python = true,
+    yaml = true,
+}
+
 local job = nil
 local req_id = 0
 local latest_complete_id = 0
@@ -41,9 +62,10 @@ local latest_complete_line = -1
 local latest_items = {}
 local showing_info = false
 local stdout_buf = ""
+local cycle_state = nil
 
 -- ==========================================
--- Minimal JSON implementation (pure Lua, zero dependencies)
+-- Minimal JSON encoder/decoder
 -- ==========================================
 
 local function json_escape(s)
@@ -88,7 +110,7 @@ local function json_decode(str)
     local parse_value
 
     local function parse_string()
-        pos = pos + 1 -- Skip the opening quote.
+        pos = pos + 1
         local res = {}
         while pos <= len do
             local c = str:sub(pos, pos)
@@ -137,7 +159,7 @@ local function json_decode(str)
     end
 
     local function parse_array()
-        pos = pos + 1 -- Skip the opening bracket.
+        pos = pos + 1
         local arr = {}
         skip_ws()
         if str:sub(pos, pos) == "]" then
@@ -162,7 +184,7 @@ local function json_decode(str)
     end
 
     local function parse_object()
-        pos = pos + 1 -- Skip the opening brace.
+        pos = pos + 1
         local obj = {}
         skip_ws()
         if str:sub(pos, pos) == "}" then
@@ -222,15 +244,8 @@ local function json_decode(str)
 end
 
 -- ==========================================
--- Buffer and cursor helpers
+-- Buffer & Cursor Helpers
 -- ==========================================
-
-local function is_python_buf(buf)
-    if not buf then return false end
-    if buf:FileType() == "python" then return true end
-    local path = buf.Path or ""
-    return path:sub(-3) == ".py"
-end
 
 local function buf_path(buf)
     if buf.AbsPath and buf.AbsPath ~= "" then
@@ -239,7 +254,7 @@ local function buf_path(buf)
     if buf.Path and buf.Path ~= "" then
         return buf.Path
     end
-    return "untitled.py"
+    return "untitled"
 end
 
 local function rune_to_byte_offset(line, target_rune)
@@ -262,14 +277,61 @@ local function rune_to_byte_offset(line, target_rune)
     return i - 1
 end
 
-local function get_char_and_prefix_before_cursor(bp)
+local function get_cursor_context(bp)
     local c = bp.Buf:GetActiveCursor()
     local line = bp.Buf:Line(c.Loc.Y)
     local byte_end = rune_to_byte_offset(line, c.Loc.X)
     local before = line:sub(1, byte_end)
-    local last_char = before:sub(-1)
+    local after = line:sub(byte_end + 1)
+    local prev_ch = before:sub(-1)
+    local next_ch = after:sub(1, 1)
     local prefix = before:match("([%w_]+)$") or ""
-    return last_char, prefix, c.Loc.Y
+    return c, line, before, after, prev_ch, next_ch, prefix
+end
+
+local function get_indent_unit(buf)
+    local use_spaces = buf.Settings["tabstospaces"]
+    local tabsize = math.floor(tonumber(buf.Settings["tabsize"]) or 4)
+    if use_spaces == false then
+        return "\t"
+    end
+    return string.rep(" ", tabsize)
+end
+
+local function should_indent_after_line(line, filetype)
+    local in_quote = nil
+    local escaped = false
+    local code_end = #line
+
+    for i = 1, #line do
+        local ch = line:sub(i, i)
+        if escaped then
+            escaped = false
+        elseif ch == "\\" then
+            escaped = true
+        elseif in_quote then
+            if ch == in_quote then
+                in_quote = nil
+            end
+        else
+            if ch == '"' or ch == "'" then
+                in_quote = ch
+            elseif ch == "#" or (ch == "/" and line:sub(i + 1, i + 1) == "/") then
+                code_end = i - 1
+                break
+            end
+        end
+    end
+
+    local trimmed = line:sub(1, code_end):gsub("%s+$", "")
+    local last = trimmed:sub(-1)
+    if last == "{" then
+        return true
+    end
+    if last == ":" and COLON_INDENT_FILETYPES[filetype] then
+        return true
+    end
+    return false
 end
 
 local function clear_info()
@@ -279,37 +341,30 @@ local function clear_info()
     end
 end
 
--- Prepare completion and suggestion lists from Core results (supports prefix and fuzzy matching).
-local function prepare_completions(items, prefix)
-    local suggestions = {}
-    local all_match_prefix = true
+local function should_add_parens(item, next_ch)
+    if next_ch == "(" then
+        return false
+    end
+    return item.kind == "function" or item.kind == "method" or item.kind == "builtin"
+end
 
-    for _, item in ipairs(items) do
-        local label = item.label
-        if type(label) == "string" and label ~= "" then
-            suggestions[#suggestions + 1] = label
-            if prefix ~= "" and label:sub(1, #prefix) ~= prefix then
-                all_match_prefix = false
-            end
+local function render_cycle_bar(items, active_idx)
+    local preview = {}
+    local max_show = math.min(#items, 8)
+    for i = 1, max_show do
+        if i == active_idx then
+            preview[i] = "[" .. items[i].label .. "]"
+        else
+            preview[i] = items[i].label
         end
     end
-
-    local completions = {}
-    if prefix ~= "" and all_match_prefix then
-        for i, label in ipairs(suggestions) do
-            completions[i] = label:sub(#prefix + 1)
-        end
-        return completions, suggestions, false
-    end
-
-    for i, label in ipairs(suggestions) do
-        completions[i] = label
-    end
-    return completions, suggestions, (#prefix > 0)
+    local suffix = (#items > max_show) and " | ..." or ""
+    micro.InfoBar():Message("LiteSense: " .. table.concat(preview, " | ") .. suffix)
+    showing_info = true
 end
 
 -- ==========================================
--- LiteSense Core communication
+-- LiteSense Core IPC
 -- ==========================================
 
 local function show_passive_hints()
@@ -317,28 +372,27 @@ local function show_passive_hints()
     if not bp or not bp.Buf then return end
     if buf_path(bp.Buf) ~= latest_complete_path then return end
 
-    local last_char, prefix, line_y = get_char_and_prefix_before_cursor(bp)
-    if line_y ~= latest_complete_line then
+    local c, _, _, _, prev_ch, _, prefix = get_cursor_context(bp)
+    if c.Loc.Y ~= latest_complete_line then
         clear_info()
         return
     end
-    if prefix == "" and last_char ~= "." then
+    if prefix == "" and prev_ch ~= "." then
         clear_info()
         return
     end
 
-    local _, suggestions = prepare_completions(latest_items, prefix)
-    if #suggestions == 0 then
+    if #latest_items == 0 then
         clear_info()
         return
     end
 
     local preview = {}
-    local max_show = math.min(#suggestions, 8)
+    local max_show = math.min(#latest_items, 8)
     for i = 1, max_show do
-        preview[i] = suggestions[i]
+        preview[i] = latest_items[i].label
     end
-    local suffix = (#suggestions > max_show) and " | ..." or ""
+    local suffix = (#latest_items > max_show) and " | ..." or ""
 
     micro.InfoBar():Message("LiteSense: " .. table.concat(preview, " | ") .. suffix)
     showing_info = true
@@ -418,7 +472,90 @@ local function request_complete(bp)
 end
 
 -- ==========================================
--- Micro hooks and Tab action
+-- Completion Insertion & Cycling
+-- ==========================================
+
+local function apply_completion_item(bp, item, start_x, line_y, add_parens)
+    local text = add_parens and (item.label .. "()") or item.label
+    bp.Buf:Insert(buffer.Loc(start_x, line_y), text)
+
+    local c = bp.Buf:GetActiveCursor()
+    local cursor_x = add_parens and (start_x + #item.label + 1) or (start_x + #item.label)
+    local end_x = start_x + #text
+    c:GotoLoc(buffer.Loc(cursor_x, line_y))
+    return cursor_x, end_x
+end
+
+function tab_complete(bp)
+    if not bp or not bp.Buf then return false end
+
+    local c = bp.Buf:GetActiveCursor()
+
+    if cycle_state ~= nil then
+        if c.Loc.Y == cycle_state.line_y and c.Loc.X == cycle_state.cursor_x then
+            bp.Buf:Remove(
+                buffer.Loc(cycle_state.start_x, cycle_state.line_y),
+                buffer.Loc(cycle_state.end_x, cycle_state.line_y)
+            )
+            local next_idx = (cycle_state.idx % #cycle_state.items) + 1
+            local item = cycle_state.items[next_idx]
+            local add_parens = should_add_parens(item, cycle_state.next_ch)
+            local cursor_x, end_x = apply_completion_item(
+                bp,
+                item,
+                cycle_state.start_x,
+                cycle_state.line_y,
+                add_parens
+            )
+            cycle_state.idx = next_idx
+            cycle_state.cursor_x = cursor_x
+            cycle_state.end_x = end_x
+            render_cycle_bar(cycle_state.items, next_idx)
+            return true
+        else
+            cycle_state = nil
+        end
+    end
+
+    if buf_path(bp.Buf) ~= latest_complete_path then return false end
+
+    local _, _, _, _, prev_ch, next_ch, prefix = get_cursor_context(bp)
+    if c.Loc.Y ~= latest_complete_line then return false end
+    if prefix == "" and prev_ch ~= "." then return false end
+    if #latest_items == 0 then return false end
+
+    local start_x = c.Loc.X - #prefix
+    local line_y = c.Loc.Y
+
+    if #prefix > 0 then
+        bp.Buf:Remove(buffer.Loc(start_x, line_y), buffer.Loc(c.Loc.X, line_y))
+    end
+
+    local first_item = latest_items[1]
+    local add_parens = should_add_parens(first_item, next_ch)
+    local cursor_x, end_x = apply_completion_item(bp, first_item, start_x, line_y, add_parens)
+
+    if #latest_items > 1 then
+        cycle_state = {
+            items = latest_items,
+            idx = 1,
+            start_x = start_x,
+            end_x = end_x,
+            cursor_x = cursor_x,
+            line_y = line_y,
+            next_ch = next_ch,
+        }
+        render_cycle_bar(latest_items, 1)
+    else
+        cycle_state = nil
+        clear_info()
+    end
+
+    return true
+end
+
+-- ==========================================
+-- Micro Hooks
 -- ==========================================
 
 function init()
@@ -426,36 +563,43 @@ function init()
     config.TryBindKey("Tab", "lua:litesense.tab_complete|Autocomplete|IndentSelection|InsertTab", true)
 end
 
-function tab_complete(bp)
-    if not bp or not bp.Buf then return false end
-    if not is_python_buf(bp.Buf) then return false end
-    if bp.Buf.HasSuggestions then return false end
+function preRune(bp, r)
+    cycle_state = nil
+    if not bp or not bp.Buf then return true end
 
-    if buf_path(bp.Buf) ~= latest_complete_path then return false end
+    local c, _, _, _, prev_ch, next_ch, _ = get_cursor_context(bp)
 
-    local last_char, prefix, line_y = get_char_and_prefix_before_cursor(bp)
-    if line_y ~= latest_complete_line then return false end
-    if prefix == "" and last_char ~= "." then return false end
-
-    local completions, suggestions, need_delete_prefix = prepare_completions(latest_items, prefix)
-    if #suggestions == 0 then return false end
-
-    if need_delete_prefix then
-        local c = bp.Buf:GetActiveCursor()
-        local start_loc = buffer.Loc(c.Loc.X - #prefix, c.Loc.Y)
-        local end_loc = buffer.Loc(c.Loc.X, c.Loc.Y)
-        bp.Buf:Remove(start_loc, end_loc)
+    if CLOSE_PAIRS[r] and next_ch == r then
+        c:GotoLoc(buffer.Loc(c.Loc.X + 1, c.Loc.Y))
+        return false
     end
 
-    showing_info = false
-    bp.Buf:Autocomplete(function(_)
-        return completions, suggestions
-    end)
+    local close_ch = OPEN_PAIRS[r]
+    if close_ch then
+        if prev_ch == "\\" then
+            return true
+        end
+        if r == "'" and prev_ch:match("[%w_]") then
+            return true
+        end
+        if (r == '"' or r == "'") and next_ch:match("[%w_]") then
+            return true
+        end
+        if (r == "(" or r == "[" or r == "{") and next_ch ~= "" and not next_ch:match("[%s%)%]%},:]") then
+            return true
+        end
+
+        local cx, cy = c.Loc.X, c.Loc.Y
+        bp.Buf:Insert(buffer.Loc(cx, cy), r .. close_ch)
+        c:GotoLoc(buffer.Loc(cx + 1, cy))
+        return false
+    end
+
     return true
 end
 
 function onRune(bp, r)
-    if not is_python_buf(bp.Buf) then return end
+    if not bp or not bp.Buf then return end
     if not r:match("^[%w_%.]$") then
         latest_items = {}
         clear_info()
@@ -464,13 +608,69 @@ function onRune(bp, r)
     request_complete(bp)
 end
 
+function preBackspace(bp)
+    cycle_state = nil
+    if not bp or not bp.Buf then return true end
+
+    local c, _, _, _, prev_ch, next_ch, _ = get_cursor_context(bp)
+    if c:HasSelection() then return true end
+
+    if prev_ch ~= "" and OPEN_PAIRS[prev_ch] == next_ch then
+        local cx, cy = c.Loc.X, c.Loc.Y
+        bp.Buf:Remove(buffer.Loc(cx - 1, cy), buffer.Loc(cx + 1, cy))
+        return false
+    end
+
+    return true
+end
+
 function onBackspace(bp)
-    if not is_python_buf(bp.Buf) then return end
-    local last_char, prefix = get_char_and_prefix_before_cursor(bp)
-    if prefix == "" and last_char ~= "." then
+    if not bp or not bp.Buf then return end
+    local _, _, _, _, prev_ch, _, prefix = get_cursor_context(bp)
+    if prefix == "" and prev_ch ~= "." then
         latest_items = {}
         clear_info()
         return
     end
     request_complete(bp)
+end
+
+function preInsertNewline(bp)
+    cycle_state = nil
+    latest_items = {}
+    clear_info()
+
+    if not bp or not bp.Buf then return true end
+
+    local c, line, _, _, prev_ch, next_ch, _ = get_cursor_context(bp)
+    if (prev_ch == "(" and next_ch == ")")
+        or (prev_ch == "[" and next_ch == "]")
+        or (prev_ch == "{" and next_ch == "}")
+    then
+        local base_indent = line:match("^(%s*)") or ""
+        local unit = get_indent_unit(bp.Buf)
+        local cx, cy = c.Loc.X, c.Loc.Y
+        local inner = "\n" .. base_indent .. unit
+        local outer = "\n" .. base_indent
+        bp.Buf:Insert(buffer.Loc(cx, cy), inner .. outer)
+        c:GotoLoc(buffer.Loc(#base_indent + #unit, cy + 1))
+        return false
+    end
+
+    return true
+end
+
+function onInsertNewline(bp)
+    if not bp or not bp.Buf then return end
+
+    local c = bp.Buf:GetActiveCursor()
+    if c.Loc.Y == 0 then return end
+
+    local prev_line = bp.Buf:Line(c.Loc.Y - 1)
+    if should_indent_after_line(prev_line, bp.Buf:FileType()) then
+        local unit = get_indent_unit(bp.Buf)
+        local cx, cy = c.Loc.X, c.Loc.Y
+        bp.Buf:Insert(buffer.Loc(cx, cy), unit)
+        c:GotoLoc(buffer.Loc(cx + #unit, cy))
+    end
 end

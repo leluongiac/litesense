@@ -1,87 +1,33 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use tree_sitter::{Node, Parser};
 
 use crate::index::{ClassInfo, FileData, Symbol};
 use crate::languages::{CompletionContext, LanguageModule};
 
 const KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+    "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+    "try", "while", "with", "yield",
 ];
 
 const BUILTINS: &[&str] = &[
-    "abs",
-    "all",
-    "any",
-    "bool",
-    "dict",
-    "dir",
-    "enumerate",
-    "filter",
-    "float",
-    "help",
-    "id",
-    "input",
-    "int",
-    "isinstance",
-    "issubclass",
-    "len",
-    "list",
-    "map",
-    "max",
-    "min",
-    "open",
-    "print",
-    "range",
-    "reversed",
-    "round",
-    "set",
-    "sorted",
-    "str",
-    "sum",
-    "tuple",
-    "type",
-    "zip",
-    "Exception",
-    "KeyError",
-    "IndexError",
-    "TypeError",
-    "ValueError",
+    "abs", "all", "any", "bool", "dict", "dir", "enumerate", "filter", "float", "help", "id",
+    "input", "int", "isinstance", "issubclass", "len", "list", "map", "max", "min", "open",
+    "print", "range", "reversed", "round", "set", "sorted", "str", "sum", "tuple", "type", "zip",
+    "Exception", "KeyError", "IndexError", "TypeError", "ValueError",
 ];
 
 const STR_METHODS: &[&str] = &[
-    "capitalize",
-    "casefold",
-    "center",
-    "count",
-    "encode",
-    "endswith",
-    "find",
-    "format",
-    "index",
-    "isalnum",
-    "isalpha",
-    "isdigit",
-    "islower",
-    "isspace",
-    "isupper",
-    "join",
-    "lower",
-    "lstrip",
-    "replace",
-    "rfind",
-    "rindex",
-    "rsplit",
-    "rstrip",
-    "split",
-    "splitlines",
-    "startswith",
-    "strip",
-    "title",
-    "upper",
-    "zfill",
+    "capitalize", "casefold", "center", "count", "encode", "endswith", "find", "format", "index",
+    "isalnum", "isalpha", "isdigit", "islower", "isspace", "isupper", "join", "lower", "lstrip",
+    "replace", "rfind", "rindex", "rsplit", "rstrip", "split", "splitlines", "startswith",
+    "strip", "title", "upper", "zfill",
 ];
 
 const LIST_METHODS: &[&str] = &[
@@ -90,33 +36,13 @@ const LIST_METHODS: &[&str] = &[
 ];
 
 const DICT_METHODS: &[&str] = &[
-    "clear",
-    "copy",
-    "fromkeys",
-    "get",
-    "items",
-    "keys",
-    "pop",
-    "popitem",
-    "setdefault",
-    "update",
-    "values",
+    "clear", "copy", "fromkeys", "get", "items", "keys", "pop", "popitem", "setdefault",
+    "update", "values",
 ];
 
 const SET_METHODS: &[&str] = &[
-    "add",
-    "clear",
-    "copy",
-    "difference",
-    "discard",
-    "intersection",
-    "issubset",
-    "issuperset",
-    "pop",
-    "remove",
-    "symmetric_difference",
-    "union",
-    "update",
+    "add", "clear", "copy", "difference", "discard", "intersection", "issubset", "issuperset",
+    "pop", "remove", "symmetric_difference", "union", "update",
 ];
 
 pub struct PythonModule {
@@ -126,6 +52,7 @@ pub struct PythonModule {
     list_members: Vec<Symbol>,
     dict_members: Vec<Symbol>,
     set_members: Vec<Symbol>,
+    introspector: ModuleIntrospector,
 }
 
 impl PythonModule {
@@ -156,6 +83,7 @@ impl PythonModule {
             list_members: to_method_symbols(LIST_METHODS),
             dict_members: to_method_symbols(DICT_METHODS),
             set_members: to_method_symbols(SET_METHODS),
+            introspector: ModuleIntrospector::new(),
         }
     }
 }
@@ -199,17 +127,18 @@ impl LanguageModule for PythonModule {
         let prefix = extract_prefix(source, byte_offset);
         let member_of = extract_member_target(source, byte_offset, prefix.len());
 
-        let (in_comment_or_string, enclosing_class) = if byte_offset == 0 {
-            (false, None)
+        let (in_comment_or_string, enclosing_class, suppress_callable_kind) = if byte_offset == 0 {
+            (false, None, false)
         } else if let Some(tree) = self.parser.parse(source, None) {
             let probe = byte_offset.saturating_sub(1);
             let root = tree.root_node();
             (
                 is_inside_comment_or_string(root, probe),
                 find_enclosing_class(root, probe, source),
+                is_inside_import_statement(root, probe),
             )
         } else {
-            (false, None)
+            (false, None, false)
         };
 
         CompletionContext {
@@ -217,6 +146,7 @@ impl LanguageModule for PythonModule {
             member_of,
             enclosing_class,
             in_comment_or_string,
+            suppress_callable_kind,
         }
     }
 
@@ -232,6 +162,28 @@ impl LanguageModule for PythonModule {
             "set" => &self.set_members,
             _ => &[],
         }
+    }
+
+    fn self_keyword(&self) -> Option<&'static str> {
+        Some("self")
+    }
+
+    fn module_file_candidates(&self, module_name: &str) -> Vec<String> {
+        let rel = module_name.replace('.', "/");
+        vec![format!("/{rel}.py"), format!("/{rel}/__init__.py")]
+    }
+
+    fn is_low_priority_member(&self, name: &str) -> bool {
+        name.starts_with("__")
+    }
+
+    fn on_file_indexed(&mut self, data: &FileData, project_dir: &Path) {
+        self.introspector
+            .schedule_imports(&data.imports, project_dir.to_path_buf());
+    }
+
+    fn resolve_external_module(&mut self, mod_name: &str, project_dir: &Path) -> Vec<Symbol> {
+        self.introspector.get_or_fetch(mod_name, project_dir)
     }
 }
 
@@ -328,7 +280,6 @@ fn collect_node(
                     },
                 );
 
-                // Infer the variable type when the left-hand side is a single identifier.
                 if left.kind() == "identifier" {
                     let var_name = node_text(left, source);
                     if let Some(inferred) = infer_assignment_type(node, source) {
@@ -426,7 +377,6 @@ fn collect_self_attributes(
     members: &mut Vec<Symbol>,
     seen: &mut HashMap<String, usize>,
 ) {
-    // Do not descend into nested class or function definitions.
     if matches!(node.kind(), "class_definition" | "function_definition") {
         return;
     }
@@ -481,10 +431,7 @@ fn infer_assignment_type(assign_node: Node, source: &str) -> Option<String> {
 
 fn extract_type_name(node: Node, source: &str) -> Option<String> {
     match node.kind() {
-        "type" => node
-            .named_child(0)
-            .and_then(|c| extract_type_name(c, source)),
-        "generic_type" => node
+        "type" | "generic_type" => node
             .named_child(0)
             .and_then(|c| extract_type_name(c, source)),
         "identifier" | "attribute" => {
@@ -694,10 +641,12 @@ fn char_pos_to_byte_offset(source: &str, target_line: usize, target_col: usize) 
     }
 
     let rest = &source[line_start_byte..];
-    for (col_count, (idx, ch)) in rest.char_indices().enumerate() {
+    let mut col_count = 0;
+    for (idx, ch) in rest.char_indices() {
         if ch == '\n' || col_count == target_col {
             return line_start_byte + idx;
         }
+        col_count += 1;
     }
 
     source.len()
@@ -754,6 +703,24 @@ fn find_enclosing_class(root: Node, probe_byte: usize, source: &str) -> Option<S
     }
 }
 
+fn is_inside_import_statement(root: Node, probe_byte: usize) -> bool {
+    let Some(mut node) = root.descendant_for_byte_range(probe_byte, probe_byte) else {
+        return false;
+    };
+    loop {
+        if matches!(
+            node.kind(),
+            "import_statement" | "import_from_statement"
+        ) {
+            return true;
+        }
+        match node.parent() {
+            Some(p) => node = p,
+            None => return false,
+        }
+    }
+}
+
 fn is_inside_comment_or_string(root: Node, probe_byte: usize) -> bool {
     let Some(mut node) = root.descendant_for_byte_range(probe_byte, probe_byte) else {
         return false;
@@ -772,4 +739,174 @@ fn is_inside_comment_or_string(root: Node, probe_byte: usize) -> bool {
             None => return false,
         }
     }
+}
+
+// =========================================================
+// Python Stdlib / Virtualenv Background Introspector
+// =========================================================
+
+const INTROSPECT_SCRIPT: &str = r#"
+import importlib, inspect, sys
+try:
+    m = importlib.import_module(sys.argv[1])
+    for name in dir(m):
+        if name.startswith('_'):
+            continue
+        try:
+            obj = getattr(m, name)
+            if inspect.ismodule(obj):
+                kind = 'module'
+            elif inspect.isclass(obj):
+                kind = 'class'
+            elif callable(obj):
+                kind = 'function'
+            else:
+                kind = 'property'
+        except Exception:
+            kind = 'property'
+        print(f"{name}\t{kind}")
+except Exception:
+    pass
+"#;
+
+struct ModuleIntrospector {
+    tx: Sender<(String, PathBuf)>,
+    scheduled: HashSet<String>,
+    cache: Arc<Mutex<HashMap<String, Vec<Symbol>>>>,
+}
+
+impl ModuleIntrospector {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel::<(String, PathBuf)>();
+        let cache = Arc::new(Mutex::new(HashMap::<String, Vec<Symbol>>::new()));
+        let worker_cache = Arc::clone(&cache);
+
+        thread::spawn(move || {
+            while let Ok((mod_name, project_dir)) = rx.recv() {
+                if let Ok(guard) = worker_cache.lock() {
+                    if guard.contains_key(&mod_name) {
+                        continue;
+                    }
+                }
+                if is_local_module(&mod_name, &project_dir) {
+                    continue;
+                }
+                let symbols = run_python_introspect(&mod_name, &project_dir);
+                if let Ok(mut guard) = worker_cache.lock() {
+                    guard.insert(mod_name, symbols);
+                }
+            }
+        });
+
+        Self {
+            tx,
+            scheduled: HashSet::new(),
+            cache,
+        }
+    }
+
+    fn schedule_imports(&mut self, imports: &HashMap<String, String>, project_dir: PathBuf) {
+        for mod_name in imports.values() {
+            if is_valid_module_name(mod_name) && self.scheduled.insert(mod_name.clone()) {
+                let _ = self.tx.send((mod_name.clone(), project_dir.clone()));
+            }
+        }
+    }
+
+    fn get_or_fetch(&mut self, mod_name: &str, project_dir: &Path) -> Vec<Symbol> {
+        if !is_valid_module_name(mod_name) {
+            return Vec::new();
+        }
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(cached) = guard.get(mod_name) {
+                return cached.clone();
+            }
+        }
+        if is_local_module(mod_name, project_dir) {
+            return Vec::new();
+        }
+        let symbols = run_python_introspect(mod_name, project_dir);
+        self.scheduled.insert(mod_name.to_string());
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.insert(mod_name.to_string(), symbols.clone());
+        }
+        symbols
+    }
+}
+
+fn is_valid_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+fn is_local_module(mod_name: &str, project_dir: &Path) -> bool {
+    let rel = mod_name.replace('.', "/");
+    project_dir.join(format!("{rel}.py")).is_file()
+        || project_dir.join(format!("{rel}/__init__.py")).is_file()
+}
+
+fn find_python_bin(project_dir: &Path) -> PathBuf {
+    let candidates = [
+        project_dir.join(".venv/bin/python"),
+        project_dir.join("venv/bin/python"),
+        project_dir.join(".venv/bin/python3"),
+        project_dir.join("venv/bin/python3"),
+    ];
+    for c in &candidates {
+        if c.is_file() {
+            return c.clone();
+        }
+    }
+    if let Some(parent) = project_dir.parent() {
+        let parent_candidates = [
+            parent.join(".venv/bin/python"),
+            parent.join("venv/bin/python"),
+        ];
+        for c in &parent_candidates {
+            if c.is_file() {
+                return c.clone();
+            }
+        }
+    }
+    PathBuf::from("python3")
+}
+
+fn run_python_introspect(mod_name: &str, project_dir: &Path) -> Vec<Symbol> {
+    let py = find_python_bin(project_dir);
+    let Ok(output) = Command::new(py)
+        .arg("-c")
+        .arg(INTROSPECT_SCRIPT)
+        .arg(mod_name)
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut symbols = Vec::new();
+    for line in stdout.lines() {
+        let Some((name, kind_raw)) = line.split_once('\t') else {
+            continue;
+        };
+        let kind = match kind_raw {
+            "module" => "module",
+            "class" => "class",
+            "function" => "function",
+            _ => "property",
+        };
+        symbols.push(Symbol {
+            name: name.to_string(),
+            kind,
+        });
+    }
+    symbols
 }

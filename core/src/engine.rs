@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::index::{normalize_path, FileData, Symbol, SymbolIndex};
+use crate::index::{normalize_path, resolve_parent_dir, FileData, Symbol, SymbolIndex};
 use crate::languages::{CompletionContext, LanguageModule, LanguageRegistry};
 use crate::protocol::CompletionItem;
 use crate::scanner::BackgroundScanner;
@@ -18,6 +18,69 @@ pub struct Engine {
     buffers: HashMap<String, String>,
     registry: LanguageRegistry,
     scanner: BackgroundScanner,
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        let index = Arc::new(Mutex::new(SymbolIndex::default()));
+        let scanner = BackgroundScanner::new(Arc::clone(&index));
+
+        Self {
+            index,
+            buffers: HashMap::new(),
+            registry: LanguageRegistry::new(),
+            scanner,
+        }
+    }
+
+    pub fn update(&mut self, file: &str, content: String) {
+        let norm = normalize_path(file);
+
+        if let Some(lang) = self.registry.get_for_file(&norm) {
+            let file_data = lang.extract_file_data(&content);
+            let project_dir = resolve_parent_dir(&norm).unwrap_or_else(|| PathBuf::from("."));
+            lang.on_file_indexed(&file_data, &project_dir);
+
+            if let Ok(mut idx) = self.index.lock() {
+                idx.update_active_file(&norm, file_data);
+            }
+            self.scanner.schedule_for_file(&norm);
+        }
+
+        self.buffers.insert(norm, content);
+    }
+
+    pub fn complete(&mut self, file: &str, line: usize, col: usize) -> Vec<CompletionItem> {
+        let norm = normalize_path(file);
+        let source = self.buffers.get(&norm).map(String::as_str).unwrap_or("");
+
+        let Some(lang) = self.registry.get_for_file(&norm) else {
+            return Vec::new();
+        };
+
+        let ctx = lang.analyze_context(source, line, col);
+        if ctx.in_comment_or_string {
+            return Vec::new();
+        }
+
+        let mut items = if let Some(ref target) = ctx.member_of {
+            complete_members(&self.index, &norm, target, &ctx, lang)
+        } else if ctx.prefix.is_empty() {
+            return Vec::new();
+        } else {
+            complete_normal(&self.index, &norm, &ctx.prefix, lang)
+        };
+
+        if ctx.suppress_callable_kind {
+            for item in &mut items {
+                if matches!(item.kind, "function" | "method" | "builtin") {
+                    item.kind = "symbol";
+                }
+            }
+        }
+
+        items
+    }
 }
 
 fn complete_normal(
@@ -58,28 +121,28 @@ fn complete_members(
     norm: &str,
     target: &str,
     ctx: &CompletionContext,
-    lang: &dyn LanguageModule,
+    lang: &mut dyn LanguageModule,
 ) -> Vec<CompletionItem> {
     let mut candidates: Vec<Symbol> = Vec::new();
+    let mut external_mod_to_query: Option<String> = None;
 
     if let Ok(idx) = index.lock() {
         let current_data = idx.get_file(norm);
 
-        if target == "self" {
+        if lang.self_keyword() == Some(target) {
             if let Some(cls) = ctx.enclosing_class.as_deref() {
                 collect_class_hierarchy_members(&idx, norm, cls, &mut candidates);
             }
         } else {
-            let resolved_mod = current_data
-                .and_then(|d| d.imports.get(target))
-                .map(String::as_str)
-                .unwrap_or(target);
+            let (resolved_mod, is_imported) = resolve_import_target(current_data, target);
 
-            if let Some(mod_data) = find_module_file(&idx, norm, resolved_mod) {
+            if let Some(mod_data) = find_module_file(&idx, norm, &resolved_mod, lang) {
                 candidates.extend(mod_data.exports.iter().cloned());
+            } else if is_imported {
+                external_mod_to_query = Some(resolved_mod);
             }
 
-            if candidates.is_empty() {
+            if candidates.is_empty() && external_mod_to_query.is_none() {
                 let inferred_type = current_data
                     .and_then(|d| d.var_types.get(target))
                     .map(String::as_str)
@@ -94,10 +157,18 @@ fn complete_members(
                         norm,
                         current_data,
                         inferred_type,
+                        lang,
                         &mut candidates,
                     );
                 }
             }
+        }
+    }
+
+    if candidates.is_empty() {
+        if let Some(mod_name) = external_mod_to_query {
+            let project_dir = resolve_parent_dir(norm).unwrap_or_else(|| PathBuf::from("."));
+            candidates = lang.resolve_external_module(&mod_name, &project_dir);
         }
     }
 
@@ -108,7 +179,7 @@ fn complete_members(
     let mut best_by_name: HashMap<String, (i32, &'static str)> = HashMap::new();
     for (order, sym) in candidates.iter().enumerate() {
         if let Some(base) = fuzzy_score(&ctx.prefix, &sym.name) {
-            let dunder_penalty = if sym.name.starts_with("__") && ctx.prefix.is_empty() {
+            let low_prio_penalty = if lang.is_low_priority_member(&sym.name) && ctx.prefix.is_empty() {
                 -50
             } else {
                 0
@@ -117,7 +188,7 @@ fn complete_members(
             insert_best(
                 &mut best_by_name,
                 &sym.name,
-                base + dunder_penalty + order_bonus,
+                base + low_prio_penalty + order_bonus,
                 sym.kind,
             );
         }
@@ -126,56 +197,19 @@ fn complete_members(
     rank_and_take(best_by_name)
 }
 
-impl Engine {
-    pub fn new() -> Self {
-        let index = Arc::new(Mutex::new(SymbolIndex::default()));
-        let scanner = BackgroundScanner::new(Arc::clone(&index));
-
-        Self {
-            index,
-            buffers: HashMap::new(),
-            registry: LanguageRegistry::new(),
-            scanner,
+fn resolve_import_target(current_data: Option<&FileData>, target: &str) -> (String, bool) {
+    let Some(data) = current_data else {
+        return (target.to_string(), false);
+    };
+    if let Some(mapped) = data.imports.get(target) {
+        return (mapped.clone(), true);
+    }
+    if let Some((head, tail)) = target.split_once('.') {
+        if let Some(mapped_head) = data.imports.get(head) {
+            return (format!("{mapped_head}.{tail}"), true);
         }
     }
-
-    pub fn update(&mut self, file: &str, content: String) {
-        let norm = normalize_path(file);
-
-        if let Some(lang) = self.registry.get_for_file(&norm) {
-            let file_data = lang.extract_file_data(&content);
-            if let Ok(mut idx) = self.index.lock() {
-                idx.update_active_file(&norm, file_data);
-            }
-            self.scanner.schedule_for_file(&norm);
-        }
-
-        self.buffers.insert(norm, content);
-    }
-
-    pub fn complete(&mut self, file: &str, line: usize, col: usize) -> Vec<CompletionItem> {
-        let norm = normalize_path(file);
-        let source = self.buffers.get(&norm).map(String::as_str).unwrap_or("");
-
-        let Some(lang) = self.registry.get_for_file(&norm) else {
-            return Vec::new();
-        };
-
-        let ctx = lang.analyze_context(source, line, col);
-        if ctx.in_comment_or_string {
-            return Vec::new();
-        }
-
-        if let Some(ref target) = ctx.member_of {
-            return complete_members(&self.index, &norm, target, &ctx, lang);
-        }
-
-        if ctx.prefix.is_empty() {
-            return Vec::new();
-        }
-
-        complete_normal(&self.index, &norm, &ctx.prefix, lang)
-    }
+    (target.to_string(), false)
 }
 
 fn resolve_qualified_class_members(
@@ -183,16 +217,16 @@ fn resolve_qualified_class_members(
     current_norm: &str,
     current_data: Option<&FileData>,
     type_ref: &str,
+    lang: &dyn LanguageModule,
     out: &mut Vec<Symbol>,
 ) {
-    // For `u = h.QuanLyUser()`, resolve the class from the module associated with `h`.
     if let Some((mod_alias, cls_name)) = type_ref.rsplit_once('.') {
         let resolved_mod = current_data
             .and_then(|d| d.imports.get(mod_alias))
             .map(String::as_str)
             .unwrap_or(mod_alias);
 
-        if let Some(mod_data) = find_module_file(idx, current_norm, resolved_mod) {
+        if let Some(mod_data) = find_module_file(idx, current_norm, resolved_mod, lang) {
             let mut visited = HashSet::new();
             collect_class_from_data(idx, current_norm, mod_data, cls_name, &mut visited, out);
             return;
@@ -224,7 +258,6 @@ fn collect_class_recursive(
         return;
     }
 
-    // Prefer finding the class in the current file.
     if let Some(cur) = idx.get_file(current_norm) {
         if let Some(cls) = cur.classes.get(bare_name) {
             out.extend(cls.members.iter().cloned());
@@ -235,7 +268,6 @@ fn collect_class_recursive(
         }
     }
 
-    // Search for the class in other project files.
     for (path, data) in idx.iter_files() {
         if path == current_norm {
             continue;
@@ -273,16 +305,18 @@ fn find_module_file<'a>(
     idx: &'a SymbolIndex,
     current_norm: &str,
     module_name: &str,
+    lang: &dyn LanguageModule,
 ) -> Option<&'a FileData> {
-    let rel = module_name.replace('.', "/");
-    let suffix_py = format!("/{rel}.py");
-    let suffix_init = format!("/{rel}/__init__.py");
+    let suffixes = lang.module_file_candidates(module_name);
+    if suffixes.is_empty() {
+        return None;
+    }
     let current_dir = Path::new(current_norm).parent();
 
     let mut fallback: Option<&'a FileData> = None;
     for (path, data) in idx.iter_files() {
         let p_slash = path.replace('\\', "/");
-        if p_slash.ends_with(&suffix_py) || p_slash.ends_with(&suffix_init) {
+        if suffixes.iter().any(|suf| p_slash.ends_with(suf)) {
             if Path::new(path).parent() == current_dir {
                 return Some(data);
             }
