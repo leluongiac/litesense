@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use tree_sitter::{Node, Parser};
+use std::time::{Duration, Instant};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::index::{ClassInfo, FileData, Symbol};
 use crate::languages::{CompletionContext, LanguageModule};
@@ -47,6 +49,7 @@ const SET_METHODS: &[&str] = &[
 
 pub struct PythonModule {
     parser: Parser,
+    last_parse: Option<(String, Tree)>,
     builtins_cache: Vec<Symbol>,
     str_members: Vec<Symbol>,
     list_members: Vec<Symbol>,
@@ -78,6 +81,7 @@ impl PythonModule {
 
         Self {
             parser,
+            last_parse: None,
             builtins_cache,
             str_members: to_method_symbols(STR_METHODS),
             list_members: to_method_symbols(LIST_METHODS),
@@ -85,6 +89,18 @@ impl PythonModule {
             set_members: to_method_symbols(SET_METHODS),
             introspector: ModuleIntrospector::new(),
         }
+    }
+
+    fn parse_cached(&mut self, source: &str) -> Option<&Tree> {
+        let hit = self
+            .last_parse
+            .as_ref()
+            .is_some_and(|(cached_src, _)| cached_src == source);
+        if !hit {
+            let tree = self.parser.parse(source, None)?;
+            self.last_parse = Some((source.to_string(), tree));
+        }
+        self.last_parse.as_ref().map(|(_, tree)| tree)
     }
 }
 
@@ -105,7 +121,7 @@ impl LanguageModule for PythonModule {
 
     fn extract_file_data(&mut self, source: &str) -> FileData {
         let mut data = FileData::default();
-        let Some(tree) = self.parser.parse(source, None) else {
+        let Some(tree) = self.parse_cached(source) else {
             return data;
         };
 
@@ -129,7 +145,7 @@ impl LanguageModule for PythonModule {
 
         let (in_comment_or_string, enclosing_class, suppress_callable_kind) = if byte_offset == 0 {
             (false, None, false)
-        } else if let Some(tree) = self.parser.parse(source, None) {
+        } else if let Some(tree) = self.parse_cached(source) {
             let probe = byte_offset.saturating_sub(1);
             let root = tree.root_node();
             (
@@ -825,12 +841,13 @@ impl ModuleIntrospector {
         if is_local_module(mod_name, project_dir) {
             return Vec::new();
         }
-        let symbols = run_python_introspect(mod_name, project_dir);
-        self.scheduled.insert(mod_name.to_string());
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.insert(mod_name.to_string(), symbols.clone());
+        // Queue in background so completion never blocks on Python startup/import.
+        if self.scheduled.insert(mod_name.to_string()) {
+            let _ = self
+                .tx
+                .send((mod_name.to_string(), project_dir.to_path_buf()));
         }
-        symbols
+        Vec::new()
     }
 }
 
@@ -875,23 +892,60 @@ fn find_python_bin(project_dir: &Path) -> PathBuf {
     PathBuf::from("python3")
 }
 
+const INTROSPECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 fn run_python_introspect(mod_name: &str, project_dir: &Path) -> Vec<Symbol> {
     let py = find_python_bin(project_dir);
-    let Ok(output) = Command::new(py)
+    let Ok(mut child) = Command::new(py)
         .arg("-c")
         .arg(INTROSPECT_SCRIPT)
         .arg(mod_name)
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
     else {
         return Vec::new();
     };
 
-    if !output.status.success() {
+    let reader = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + INTROSPECT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break None,
+        }
+    };
+
+    let Some(status) = status else {
+        if let Some(handle) = reader {
+            let _ = handle.join();
+        }
+        return Vec::new();
+    };
+
+    let stdout_bytes = reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
         return Vec::new();
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut symbols = Vec::new();
     for line in stdout.lines() {
         let Some((name, kind_raw)) = line.split_once('\t') else {
